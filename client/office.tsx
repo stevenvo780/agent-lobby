@@ -914,7 +914,16 @@ export interface OfficeFloorsProps extends Omit<OfficeSceneProps, "office"> {
 export function OfficeFloors({ floors, footer = null, onRoomsInView, inView = null, ...canvas }: OfficeFloorsProps) {
   const { tile } = canvas;
   const seen = useMemo(() => (inView ? new Set(inView) : null), [inView]);
-  const tops = useRef(new Map<string, number>());
+  // A floor's office starts where its block starts in the scroll, plus the title above it inside the block.
+  const blocks = useRef(new Map<string, number>());
+  const inner = useRef(new Map<string, number>());
+  const tops = {
+    get(hostId: string): number | undefined {
+      const block = blocks.current.get(hostId);
+      const offset = inner.current.get(hostId);
+      return block === undefined || offset === undefined ? undefined : block + offset;
+    },
+  };
   const floorsRef = useRef(floors);
   floorsRef.current = floors;
   const { onScroll, onLayout, report } = useRoomsInView(
@@ -922,7 +931,7 @@ export function OfficeFloors({ floors, footer = null, onRoomsInView, inView = nu
     (top, height) =>
       floorsInView(
         floorsRef.current.flatMap((floor) => {
-          const at = tops.current.get(floor.hostId);
+          const at = tops.get(floor.hostId);
           return floor.folded || at === undefined ? [] : [{ office: floor.office, top: at }];
         }),
         top,
@@ -931,22 +940,33 @@ export function OfficeFloors({ floors, footer = null, onRoomsInView, inView = nu
       ),
     [floors, tile],
   );
-  const placeFloor = (hostId: string) => (event: LayoutChangeEvent) => {
-    tops.current.set(hostId, event.nativeEvent.layout.y);
+  const placeBlock = (hostId: string) => (event: LayoutChangeEvent) => {
+    blocks.current.set(hostId, event.nativeEvent.layout.y);
     report();
   };
+  const placeOffice = (hostId: string) => (event: LayoutChangeEvent) => {
+    inner.current.set(hostId, event.nativeEvent.layout.y);
+    report();
+  };
+  // An envelope only travels inside one host.
+  const mailOf = useMemo(
+    () =>
+      new Map(
+        floors.map((floor) => [floor.hostId, canvas.exchanges.filter((exchange) => floor.office.roomOf.has(exchange.to))]),
+      ),
+    [floors, canvas.exchanges],
+  );
   return (
     <ScrollView style={{ flex: 1 }} onScroll={onScroll} onLayout={onLayout} scrollEventThrottle={200}>
       {floors.map((floor) => (
-        <View key={floor.hostId}>
+        <View key={floor.hostId} onLayout={placeBlock(floor.hostId)}>
           {floor.title}
           {floor.folded ? null : (
-            <View onLayout={placeFloor(floor.hostId)}>
+            <View onLayout={placeOffice(floor.hostId)}>
               <OfficeCanvas
                 {...canvas}
                 office={floor.office}
-                // An envelope only travels inside one host.
-                exchanges={canvas.exchanges.filter((exchange) => floor.office.roomOf.has(exchange.to))}
+                exchanges={mailOf.get(floor.hostId) ?? NO_MAIL}
                 seen={seen}
               />
             </View>
@@ -958,7 +978,10 @@ export function OfficeFloors({ floors, footer = null, onRoomsInView, inView = nu
   );
 }
 
-function OfficeCanvas({
+const NO_MAIL: readonly Exchange[] = [];
+
+// One floor redraws only when what it shows changed, not on every update of another host.
+const OfficeCanvas = memo(function OfficeCanvas({
   theme,
   office,
   tile,
@@ -1178,4 +1201,4 @@ function OfficeCanvas({
         </View>
       </ScrollView>
   );
-}
+});

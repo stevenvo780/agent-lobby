@@ -58,8 +58,12 @@ export function createFleetDirectory<Api extends DirectoryApi>(
   const update = (hostId: string, patch: Partial<HostState>) => {
     // A host let go of since then reports nothing.
     if (!alive || !running.has(hostId)) return;
+    const before = states.get(hostId) ?? EMPTY_HOST;
+    // The backstop reports the same truncation and no error every few minutes: nothing to draw.
+    const keys = Object.keys(patch) as (keyof HostState)[];
+    if (states.has(hostId) && keys.every((key) => patch[key] === before[key])) return;
     const next = new Map(states);
-    next.set(hostId, { ...(states.get(hostId) ?? EMPTY_HOST), ...patch });
+    next.set(hostId, { ...before, ...patch });
     states = next;
     report(states);
   };

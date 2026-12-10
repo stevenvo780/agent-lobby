@@ -98,8 +98,14 @@ export function useFeed(
     };
 
     const backfill = (agentId: string) => {
-      void apiFor(agentId)
-        .agents.ref(agentId)
+      let api: PaseoApi;
+      try {
+        api = apiFor(agentId);
+      } catch {
+        return;
+      }
+      void api.agents
+        .ref(agentId)
         .timeline.refetch({ direction: "tail", limit: BACKFILL_LIMIT, projection: "projected" })
         .then((page) => {
           if (subscriptions.has(agentId)) enqueue(eventsFromHistory(agentId, page.entries, Date.now()));
@@ -120,7 +126,15 @@ export function useFeed(
           sync.current();
         },
       };
-      const lease = hubOf(agentId).acquire(agentId, (update) => {
+      let hub: FeedHub<PaseoAgentTimelineEvent>;
+      try {
+        hub = hubOf(agentId);
+      } catch {
+        // Its host has gone; the view is about to drop it.
+        failed.set(agentId, Date.now());
+        return;
+      }
+      const lease = hub.acquire(agentId, (update) => {
         if (subscriptions.get(agentId) !== entry) return;
         switch (update.event.type) {
           case "error":
