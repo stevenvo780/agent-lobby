@@ -49,11 +49,16 @@ export function timelineHub(paseo: PaseoApi): FeedHub<PaseoAgentTimelineEvent> {
 }
 
 /**
- * Live bubbles and exchanges for the agents a view is showing. Pass the agents
+ * Live bubbles and exchanges for the agents a view is showing; `apiFor` names the
+ * host each agent lives on, and must keep its identity while that does not change. Pass the agents
  * of the visible room; `planFeed` picks which of them this view wants, and the
  * hub grants them out of one budget shared by every mounted view.
  */
-export function useFeed(paseo: PaseoApi, candidates: readonly FeedCandidate[], options?: FeedOptions): Feed {
+export function useFeed(
+  apiFor: (agentId: string) => PaseoApi,
+  candidates: readonly FeedCandidate[],
+  options?: FeedOptions,
+): Feed {
   const enabled = options?.enabled ?? true;
   const cap = options?.cap ?? FEED_CAP;
   const [feed, setFeed] = useState<FeedState>(EMPTY_FEED);
@@ -68,7 +73,8 @@ export function useFeed(paseo: PaseoApi, candidates: readonly FeedCandidate[], o
 
   useEffect(() => {
     let alive = true;
-    const hub = timelineHub(paseo);
+    // Each agent's timeline comes from its own host, out of that connection's budget.
+    const hubOf = (agentId: string) => timelineHub(apiFor(agentId));
     const view = {};
     const subscriptions = new Map<string, { since: number; stop: () => void }>();
     const lastWanted = new Map<string, number>();
@@ -92,8 +98,8 @@ export function useFeed(paseo: PaseoApi, candidates: readonly FeedCandidate[], o
     };
 
     const backfill = (agentId: string) => {
-      void paseo.agents
-        .ref(agentId)
+      void apiFor(agentId)
+        .agents.ref(agentId)
         .timeline.refetch({ direction: "tail", limit: BACKFILL_LIMIT, projection: "projected" })
         .then((page) => {
           if (subscriptions.has(agentId)) enqueue(eventsFromHistory(agentId, page.entries, Date.now()));
@@ -114,7 +120,7 @@ export function useFeed(paseo: PaseoApi, candidates: readonly FeedCandidate[], o
           sync.current();
         },
       };
-      const lease = hub.acquire(agentId, (update) => {
+      const lease = hubOf(agentId).acquire(agentId, (update) => {
         if (subscriptions.get(agentId) !== entry) return;
         switch (update.event.type) {
           case "error":
@@ -193,7 +199,7 @@ export function useFeed(paseo: PaseoApi, candidates: readonly FeedCandidate[], o
       for (const entry of subscriptions.values()) entry.stop();
       subscriptions.clear();
     };
-  }, [paseo]);
+  }, [apiFor]);
 
   // States and membership decide the plan; activity timestamps alone do not re-run it.
   const signature = candidates.map((candidate) => `${candidate.id}:${candidate.state}`).join("|");

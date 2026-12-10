@@ -1,3 +1,4 @@
+import { localWorkspaceId } from "./host-ids";
 import type { PaseoAgent, PaseoWorkspace } from "./paseo-types";
 
 export type CrewState = "needs-input" | "failed" | "working" | "ready" | "idle" | "closed";
@@ -238,12 +239,14 @@ export function groupByWorkspace(
   const groups: CrewGroup[] = [];
   for (const [workspaceId, nodes] of buckets) {
     const workspace = workspaces.get(workspaceId);
+    // Across hosts the ID carries its host; the name shows only the daemon's own.
+    const local = localWorkspaceId(workspaceId);
     groups.push({
       workspaceId,
       name: workspace
         ? `${workspace.projectDisplayName} · ${workspace.name}`
-        : workspaceId
-          ? workspaceId.slice(0, 8)
+        : local
+          ? local.slice(0, 8)
           : "No workspace",
       roots: nodes,
       counts: countStates(nodes),

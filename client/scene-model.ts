@@ -459,3 +459,22 @@ export function indexNodes(roots: readonly CrewNode[]): Map<string, CrewNode> {
   for (const root of roots) walk(root);
   return out;
 }
+
+/**
+ * The rooms on screen across floors stacked in one scroll. Each floor's `top`
+ * is where its office starts in the scroll, in pixels, as are `scrollTop` and
+ * `height`; a floor wholly off screen contributes nothing.
+ */
+export function floorsInView(
+  floors: readonly { office: Office; top: number }[],
+  scrollTop: number,
+  height: number,
+  tile: number,
+): string[] {
+  return floors.flatMap((floor) => {
+    const top = (scrollTop - floor.top) / tile;
+    const bottom = (scrollTop + height - floor.top) / tile;
+    if (bottom <= 0 || top >= floor.office.height) return [];
+    return roomsInView(floor.office, top, bottom);
+  });
+}

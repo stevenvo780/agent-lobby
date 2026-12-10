@@ -1,12 +1,14 @@
 import { usePaseo, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/react-native";
-import type { PaseoAgent } from "./paseo-types";
+import type { PaseoAgent, PaseoWorkspace } from "./paseo-types";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PixelRatio, Pressable, Text, View, type LayoutChangeEvent, type StyleProp, type ViewStyle } from "react-native";
 import { AgentDialogs, Detail, useAgentActions } from "./detail";
 import { DockHandle } from "./dock-handle";
 import { SIDE_DOCK_MIN_WIDTH, bottomDockHeight, readSize, sideDockWidth } from "./dock-model";
 import { candidatesOf } from "./feed-plan";
+import { FloorTitle, FoldedFloors } from "./floors";
+import { hostOfWorkspace, planFloors } from "./hosts-model";
 import { CrewList } from "./list";
 import {
   buildForest,
@@ -27,7 +29,7 @@ import {
   type CrewState,
 } from "./model";
 import { MotionPaused } from "./motion";
-import { OfficeScene } from "./office";
+import { OfficeFloors, OfficeScene, type FloorView } from "./office";
 import {
   isDormant,
   layoutOffice,
@@ -54,6 +56,7 @@ import {
 } from "./ui";
 import { useDirectory, useShown, useWake } from "./use-directory";
 import { useFeed } from "./use-feed";
+import { useFleetDirectory } from "./use-fleet";
 import { nextWake, paneShown } from "./wake";
 import { recall, remember } from "./web";
 
@@ -61,6 +64,7 @@ type Filter = CrewState | "all";
 type Mode = "office" | "list";
 
 const NOBODY: ReadonlySet<string> = new Set();
+const EMPTY_OFFICE: Office = layoutOffice([], { width: 0 });
 
 export interface CrewViewProps extends PluginSurfaceProps {
   scope: string | null;
@@ -91,11 +95,23 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
   }));
   // The host keeps a pane mounted behind another tab; then nothing here runs.
   const shown = useShown(paneShown(size.view, size.height));
-  const directory = useDirectory(paseo, shown);
+  // The surface spans every host the app is connected to, a floor each; a workspace's panel stays on its host.
+  const spansHosts = !inPanel;
+  const single = useDirectory(paseo, shown && !spansHosts);
+  const fleet = useFleetDirectory(paseo, host, spansHosts, shown);
+  const directory = spansHosts ? fleet : single;
+  // Floors are drawn once there is more than one host to tell apart.
+  const floored = spansHosts && fleet.hosts.length > 1;
+  const ownApi = useCallback(() => paseo, [paseo]);
+  const apiFor = spansHosts ? fleet.apiFor : ownApi;
+  const hostLabels = useMemo(() => new Map(fleet.hosts.map((entry) => [entry.hostId, entry.label])), [fleet.hosts]);
+  // Floors nobody is in that were opened by hand, and busy floors folded by hand.
+  const [opened, setOpened] = useState<ReadonlySet<string>>(NOBODY);
+  const [foldedFloors, setFoldedFloors] = useState<ReadonlySet<string>>(NOBODY);
   // Time moves here only when something drawn depends on it: see `wakeAt`.
   const [turn, setTurn] = useState(0);
   const now = useMemo(() => Date.now(), [turn, directory.agents, shown]);
-  const actions = useAgentActions(paseo);
+  const actions = useAgentActions(apiFor);
   const reducedMotion = useReducedMotion();
   const [mode, setMode] = useState<Mode>("office");
   const [query, setQuery] = useState("");
@@ -110,8 +126,14 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
   const roots = useMemo(() => buildForest(directory.agents.values(), scope), [directory.agents, scope]);
   const counts = useMemo(() => countStates(roots), [roots]);
   const workspaceName = useCallback(
-    (agent: PaseoAgent) => (agent.workspaceId ? (directory.workspaces.get(agent.workspaceId)?.name ?? null) : null),
-    [directory.workspaces],
+    (agent: PaseoAgent) => {
+      const name = agent.workspaceId ? (directory.workspaces.get(agent.workspaceId)?.name ?? null) : null;
+      if (!floored) return name;
+      // Across hosts the host is part of where an agent is, and a search finds it by its host's name.
+      const label = hostLabels.get(hostOfWorkspace(agent.workspaceId ?? "") ?? "");
+      return label ? (name ? `${label} · ${name}` : label) : name;
+    },
+    [directory.workspaces, floored, hostLabels],
   );
   const keep = useCallback(
     (node: CrewNode) =>
@@ -153,22 +175,37 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
     return everyGroup.filter(
       (group) =>
         !isDormant(group) ||
+        // Its floor was opened by hand to see who has left.
+        opened.has(hostOfWorkspace(group.workspaceId) ?? "") ||
         // Its last agent is still walking out.
         candidatesOf(group.roots).some((candidate) => holding.has(candidate.id)) ||
         (highlighted !== null && candidatesOf(group.roots).some((candidate) => highlighted.has(candidate.id))),
     );
-  }, [everyGroup, scope, highlighted, holding]);
+  }, [everyGroup, scope, highlighted, holding, opened]);
   const folded = everyGroup.length - groups.length;
-  // Laid out whole each time; what came out as before is the object from before, and is not drawn again.
-  const lastPlan = useRef<Office | null>(null);
-  const plan = useMemo(() => {
-    const next = shareOffice(lastPlan.current, layoutOffice(groups, { width: scale.widthTiles, agents: directory.agents, holding }));
-    lastPlan.current = next;
+  const floorPlan = useMemo(
+    () => (floored ? planFloors(fleet.hosts, roots, groups, fleet.hostOf, opened) : null),
+    [floored, fleet.hosts, roots, groups, fleet.hostOf, opened],
+  );
+  // Laid out whole each time, a floor at a time; what came out as before is the object from before, and is
+  // not drawn again. A folded floor is not laid out.
+  const lastPlans = useRef<ReadonlyMap<string, Office>>(new Map());
+  const plans = useMemo(() => {
+    const wanted = floorPlan
+      ? floorPlan.floors.filter((floor) => !foldedFloors.has(floor.hostId)).map((floor) => ({ key: floor.hostId, groups: floor.groups }))
+      : [{ key: "", groups }];
+    const next = new Map<string, Office>();
+    for (const floor of wanted) {
+      const laid = layoutOffice(floor.groups, { width: scale.widthTiles, agents: directory.agents, holding });
+      next.set(floor.key, shareOffice(lastPlans.current.get(floor.key) ?? null, laid));
+    }
+    lastPlans.current = next;
     return next;
-  }, [groups, scale.widthTiles, directory.agents, holding]);
+  }, [floorPlan, foldedFloors, groups, scale.widthTiles, directory.agents, holding]);
+  const offices = useMemo(() => [...plans.values()], [plans]);
   useEffect(() => {
-    seatedBefore.current = office ? new Set(plan.desks.keys()) : NOBODY;
-  }, [plan, office]);
+    seatedBefore.current = office ? new Set(offices.flatMap((entry) => [...entry.desks.keys()])) : NOBODY;
+  }, [offices, office]);
   useEffect(() => {
     // Whoever is no longer closed, or no longer here, is forgotten.
     setLeft((current) => {
@@ -179,22 +216,34 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
   const onLeft = useCallback((agentId: string) => setLeft((current) => new Set(current).add(agentId)), []);
   const lastPresences = useRef<ReadonlyMap<string, Presence> | null>(null);
   const presences = useMemo(() => {
-    const next = sharePresences(lastPresences.current, presencesOf(plan, directory.agents, crewState, now));
+    const merged = new Map<string, Presence>();
+    for (const entry of offices) {
+      for (const [id, presence] of presencesOf(entry, directory.agents, crewState, now)) merged.set(id, presence);
+    }
+    const next = sharePresences(lastPresences.current, merged);
     lastPresences.current = next;
     return next;
-  }, [plan, directory.agents, now]);
+  }, [offices, directory.agents, now]);
   // Only the rooms on screen compete for the live subscriptions.
   const candidates = useMemo(() => {
     const visible = inView ? new Set(inView) : null;
-    return candidatesOf(groups.filter((group) => !visible || visible.has(group.workspaceId)).flatMap((group) => group.roots));
-  }, [groups, inView]);
+    const folded = (group: (typeof groups)[number]) => foldedFloors.has(hostOfWorkspace(group.workspaceId) ?? "");
+    return candidatesOf(
+      groups.filter((group) => (!visible || visible.has(group.workspaceId)) && !folded(group)).flatMap((group) => group.roots),
+    );
+  }, [groups, inView, foldedFloors]);
   // The scene's own size passes through nothing too; its leases are held through that like the rest.
   const sceneShown = useShown(size.scene > 0);
-  const feed = useFeed(paseo, candidates, { enabled: shown && office && sceneShown });
+  const feed = useFeed(apiFor, candidates, { enabled: shown && office && sceneShown });
 
   const openAgent = useCallback(
-    (agent: PaseoAgent) => navigation?.openAgent({ agentId: agent.id, serverId: host.id }),
-    [navigation, host.id],
+    (agent: PaseoAgent) =>
+      // Across hosts an agent's workspace ID carries its host.
+      navigation?.openAgent({
+        agentId: agent.id,
+        serverId: (spansHosts ? hostOfWorkspace(agent.workspaceId ?? "") : null) ?? host.id,
+      }),
+    [navigation, host.id, spansHosts],
   );
   const toggle = useCallback((agentId: string) => {
     setClosedRoom(null);
@@ -205,19 +254,22 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
     setClosedRoom((current) => (current === workspaceId ? null : workspaceId));
   }, []);
   const closedList = useMemo(() => {
-    const room = office && closedRoom ? plan.rooms.find((entry) => entry.workspaceId === closedRoom) : undefined;
+    const room =
+      office && closedRoom
+        ? offices.flatMap((entry) => entry.rooms).find((entry) => entry.workspaceId === closedRoom)
+        : undefined;
     if (!room?.closed) return null;
     const listed = room.closed.ids.flatMap((id) => nodes.get(id) ?? []);
     // What a search or filter singles out comes first.
     const first = highlighted ? listed.filter((node) => highlighted.has(node.agent.id)) : [];
     return { name: room.name, nodes: [...first, ...listed.filter((node) => !first.includes(node))], matching: first.length };
-  }, [office, closedRoom, plan, nodes, highlighted]);
+  }, [office, closedRoom, offices, nodes, highlighted]);
 
   const detailFor = useCallback(
     (node: CrewNode, place: { dock: boolean; style: StyleProp<ViewStyle> }) => (
       <Detail
         theme={theme}
-        paseo={paseo}
+        paseo={apiFor(node.agent.id)}
         node={node}
         shown={shown}
         still={reducedMotion}
@@ -243,12 +295,75 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
         chatStyle={place.dock ? { flex: 1 } : undefined}
       />
     ),
-    [theme, paseo, shown, reducedMotion, workspaceName, closedList, navigation, openAgent, setDialog, respond, busy],
+    [theme, apiFor, shown, reducedMotion, workspaceName, closedList, navigation, openAgent, setDialog, respond, busy],
   );
   const renderDetail = useCallback(
     (node: CrewNode, style: StyleProp<ViewStyle>) => detailFor(node, { dock: false, style }),
     [detailFor],
   );
+
+  const sceneProps = {
+    theme,
+    tile: scale.tile,
+    nodes,
+    agents: directory.agents,
+    presences,
+    bubbles: feed.bubbles,
+    exchanges: feed.exchanges,
+    selected,
+    highlighted,
+    still: reducedMotion,
+    onSelect: toggle,
+    onLeft,
+    onOpenClosed: openClosed,
+    available: size.scene,
+    onRoomsInView: setInView,
+    inView,
+  };
+  // A busy floor folds and unfolds by its title; a floor nobody is in opens from the list under the last one.
+  const toggleFloor = useCallback(
+    (hostId: string, live: boolean) => {
+      const flip = (current: ReadonlySet<string>) => {
+        const next = new Set(current);
+        if (!next.delete(hostId)) next.add(hostId);
+        return next;
+      };
+      if (live) setFoldedFloors(flip);
+      else setOpened(flip);
+    },
+    [],
+  );
+  const floorViews = useMemo<FloorView[]>(
+    () =>
+      (floorPlan?.floors ?? []).map((floor) => {
+        const folded = foldedFloors.has(floor.hostId);
+        return {
+          hostId: floor.hostId,
+          office: plans.get(floor.hostId) ?? EMPTY_OFFICE,
+          folded,
+          title: (
+            <FloorTitle
+              theme={theme}
+              floor={floor}
+              folded={folded}
+              current={floor.hostId === host.id}
+              onToggle={toggleFloor}
+            />
+          ),
+        };
+      }),
+    [floorPlan, foldedFloors, plans, theme, host.id, toggleFloor],
+  );
+  // Listed under one heading per workspace, which names its host once there are several.
+  const listWorkspaces = useMemo(() => {
+    if (!floored) return directory.workspaces;
+    const out = new Map<string, PaseoWorkspace>();
+    for (const [id, workspace] of directory.workspaces) {
+      const label = hostLabels.get(hostOfWorkspace(id) ?? "");
+      out.set(id, label ? { ...workspace, projectDisplayName: `${label} · ${workspace.projectDisplayName}` } : workspace);
+    }
+    return out;
+  }, [floored, directory.workspaces, hostLabels]);
 
   const chips = STATE_ORDER.filter((state) => counts[state] > 0);
   const emptyLabel =
@@ -264,11 +379,12 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
     if (!selected) return undefined;
     const seated = nodes.get(selected);
     if (seated) return seated;
-    const visitor = office && plan.visitors.has(selected) ? directory.agents.get(selected) : undefined;
+    const visitor =
+      office && offices.some((entry) => entry.visitors.has(selected)) ? directory.agents.get(selected) : undefined;
     return visitor
       ? { agent: visitor, state: crewState(visitor), depth: 0, children: [], descendants: 0 }
       : undefined;
-  }, [selected, nodes, office, plan.visitors, directory.agents]);
+  }, [selected, nodes, office, offices, directory.agents]);
   const sideDock = size.view >= SIDE_DOCK_MIN_WIDTH;
   // A chat reads better wider; until it is dragged the office keeps at least as much as the dock takes.
   const dockWidth = sideDockWidth(size.view, dockWanted.side);
@@ -304,12 +420,15 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
   const wakeAt = useMemo(() => {
     if (!shown) return null;
     const aged = office ? (closedList?.nodes ?? []) : [...nodes.values()];
+    const changes = office
+      ? offices.flatMap((entry) => nextPresenceChange(entry, directory.agents, crewState, now) ?? [])
+      : [];
     return nextWake(
-      office ? nextPresenceChange(plan, directory.agents, crewState, now) : null,
+      changes.length > 0 ? Math.min(...changes) : null,
       aged.map((node) => nextAgeChange(activityAt(node.agent), now)),
       now,
     );
-  }, [shown, office, closedList, nodes, plan, directory.agents, now]);
+  }, [shown, office, closedList, nodes, offices, directory.agents, now]);
   useWake(wakeAt, turn, () => setTurn((count) => count + 1));
   const onSceneLayout = (event: LayoutChangeEvent) => {
     const width = Math.round(event.nativeEvent.layout.width);
@@ -434,32 +553,30 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
       {office ? (
         <View style={{ flex: 1, flexDirection: sideDock ? "row" : "column", paddingTop: space.sm }} onLayout={onColumnLayout}>
           <View style={{ flex: 1, minWidth: 0, minHeight: 0 }} onLayout={onSceneLayout}>
-            {roots.length === 0 ? (
+            {floorPlan ? (
+              size.scene > 0 ? (
+                <OfficeFloors
+                  {...sceneProps}
+                  floors={floorViews}
+                  footer={
+                    <FoldedFloors
+                      theme={theme}
+                      quiet={floorPlan.quiet}
+                      away={floorPlan.away}
+                      nobody={floorPlan.floors.length === 0 && directory.phase !== "loading"}
+                      onOpen={toggleFloor}
+                    />
+                  }
+                />
+              ) : null
+            ) : roots.length === 0 ? (
               emptyLabel ? (
                 <Empty theme={theme} label={emptyLabel} />
               ) : null
             ) : groups.length === 0 ? (
               <Empty theme={theme} label="Nobody is in" />
             ) : size.scene > 0 ? (
-              <OfficeScene
-                theme={theme}
-                office={plan}
-                tile={scale.tile}
-                nodes={nodes}
-                agents={directory.agents}
-                presences={presences}
-                bubbles={feed.bubbles}
-                exchanges={feed.exchanges}
-                selected={selected}
-                highlighted={highlighted}
-                still={reducedMotion}
-                onSelect={toggle}
-                onLeft={onLeft}
-                onOpenClosed={openClosed}
-                available={size.scene}
-                onRoomsInView={setInView}
-                inView={inView}
-              />
+              <OfficeScene {...sceneProps} office={offices[0] ?? EMPTY_OFFICE} />
             ) : null}
           </View>
           {selectedNode ? (
@@ -532,7 +649,7 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
           theme={theme}
           roots={listed}
           grouped={scope === null}
-          workspaces={directory.workspaces}
+          workspaces={listWorkspaces}
           now={now}
           compact={layout.compact}
           selected={selected}
@@ -546,7 +663,7 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
 
       <AgentDialogs
         theme={theme}
-        paseo={paseo}
+        apiFor={apiFor}
         actions={actions}
         agents={directory.agents}
         platform={layout.platform}

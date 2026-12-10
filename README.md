@@ -18,7 +18,14 @@ It adds two things to Paseo:
   **Open Lobby** open it.
 - **Lobby surface** (Command Center: **Open Lobby across workspaces**): every workspace at once as
   one floor plan, rooms of different sizes sharing walls, each with its own door. Workspaces whose
-  agents are all closed stay folded away until a search or the Closed filter asks for them.
+  agents are all closed stay folded away until a search or the Closed filter asks for them. A
+  sidebar entry opens it too, for the phone app, which has no Command Center at hand.
+- **Every host**: when the app is connected to more than one host, the surface stacks one floor per
+  host, titled with the host's name and what its agents are doing. Floors that need you come first,
+  then failed, working, and anyone in; a floor folds by its title. Hosts nobody is in are listed
+  under the last floor, each opening its floor when pressed, and hosts that are not connected are
+  named apart. Opening an agent, Allow, Deny, Message and Archive go to the agent's own host. The
+  workspace tab stays on its own host.
 
 ## Reading the office
 
@@ -123,6 +130,10 @@ Workspace names come from `workspaces.list` and refresh on `workspace_update`, a
 turns up in a workspace not yet known. Those `workspace_update` events only reach a plugin through a
 list subscription of its own, so the plugin keeps one open for as long as it is loaded, shared by
 the header buttons and every view.
+
+Across hosts each host is followed on its own connection, with the same one agent and one
+workspace list subscription as a single host, and only while the surface is shown; a host that goes
+offline is let go of. The host the app has open shares its connection with the other Lobby views.
 
 Speech and messages come from agent timelines. Each timeline subscription costs the daemon one, so
 the plugin keeps at most eight open per daemon connection, however many Lobby tabs and surfaces

@@ -23,8 +23,8 @@ export interface AgentActions {
   respond: (agent: PaseoAgent, requestId: string, allow: boolean) => Promise<void>;
 }
 
-/** The actions an agent's detail offers, shared by the list and the office. */
-export function useAgentActions(paseo: PaseoApi): AgentActions {
+/** The actions an agent's detail offers, shared by the list and the office; `apiFor` names each agent's host. */
+export function useAgentActions(apiFor: (agentId: string) => PaseoApi): AgentActions {
   const toast = useToast();
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [draft, setDraft] = useState("");
@@ -50,12 +50,12 @@ export function useAgentActions(paseo: PaseoApi): AgentActions {
   const respond = useCallback(
     (agent: PaseoAgent, requestId: string, allow: boolean) =>
       run(allow ? "Allowed" : "Denied", () =>
-        paseo.agents.ref(agent.id).respondToPermission({
+        apiFor(agent.id).agents.ref(agent.id).respondToPermission({
           requestId,
           response: allow ? { behavior: "allow" } : { behavior: "deny", message: "Denied from Lobby" },
         }),
       ),
-    [paseo, run],
+    [apiFor, run],
   );
 
   return { dialog, setDialog, draft, setDraft, busy, run, respond };
@@ -241,13 +241,14 @@ export function Detail({
 /** The message, archive and permission dialogs. `agents` is the live directory, so an answered request disappears. */
 export function AgentDialogs({
   theme,
-  paseo,
+  apiFor,
   actions,
   agents,
   platform,
 }: {
   theme: PluginTheme;
-  paseo: PaseoApi;
+  /** The API of the host an agent lives on. */
+  apiFor: (agentId: string) => PaseoApi;
   actions: AgentActions;
   agents: ReadonlyMap<string, PaseoAgent>;
   platform: "ios" | "android" | "web";
@@ -296,7 +297,7 @@ export function AgentDialogs({
                   label="Send"
                   disabled={busy || draft.trim().length === 0}
                   onPress={() =>
-                    void run("Message sent", () => paseo.agents.ref(dialog.agent.id).send(draft.trim()))
+                    void run("Message sent", () => apiFor(dialog.agent.id).agents.ref(dialog.agent.id).send(draft.trim()))
                   }
                 />
               </View>
@@ -323,7 +324,7 @@ export function AgentDialogs({
                   variant="destructive"
                   label="Archive"
                   disabled={busy}
-                  onPress={() => void run("Archived", () => paseo.agents.ref(dialog.agent.id).archive())}
+                  onPress={() => void run("Archived", () => apiFor(dialog.agent.id).agents.ref(dialog.agent.id).archive())}
                 />
               </View>
             </>

@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/react-native";
 import type { PaseoAgent } from "./paseo-types";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import {
   Pressable,
   Text,
@@ -28,6 +28,7 @@ import {
   markerPath,
   markerProgress,
   moveKind,
+  floorsInView,
   roomsInView,
   spotOf,
   touchSlop,
@@ -838,7 +839,126 @@ export interface OfficeSceneProps {
   inView?: readonly string[] | null;
 }
 
-export function OfficeScene({
+type CanvasProps = Omit<OfficeSceneProps, "onRoomsInView" | "inView"> & {
+  /** The rooms on screen, once known: nobody in any other room is animated. */
+  seen: ReadonlySet<string> | null;
+};
+
+/** Reports the rooms on screen to `onRoomsInView` when they change; `measure` reads them off the scroll. */
+function useRoomsInView(
+  onRoomsInView: ((workspaceIds: readonly string[]) => void) | undefined,
+  measure: (top: number, height: number) => string[],
+  layoutKey: readonly unknown[],
+) {
+  const scroll = useRef({ top: 0, height: 0 });
+  const reported = useRef("");
+  const report = () => {
+    if (!onRoomsInView || scroll.current.height === 0) return;
+    const rooms = measure(scroll.current.top, scroll.current.height);
+    const key = rooms.join("|");
+    if (key === reported.current) return;
+    reported.current = key;
+    onRoomsInView(rooms);
+  };
+  const reportRef = useRef(report);
+  reportRef.current = report;
+  useEffect(() => {
+    reportRef.current();
+  }, layoutKey);
+  const onScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    scroll.current.top = event.nativeEvent.contentOffset.y;
+    report();
+  };
+  const onLayout = (event: LayoutChangeEvent) => {
+    scroll.current.height = event.nativeEvent.layout.height;
+    report();
+  };
+  return { onScroll, onLayout, report: () => reportRef.current() };
+}
+
+export function OfficeScene({ onRoomsInView, inView = null, ...canvas }: OfficeSceneProps) {
+  const { office, tile } = canvas;
+  const seen = useMemo(() => (inView ? new Set(inView) : null), [inView]);
+  const { onScroll, onLayout } = useRoomsInView(
+    onRoomsInView,
+    (top, height) => roomsInView(office, top / tile, (top + height) / tile),
+    [office, tile],
+  );
+  return (
+    <ScrollView style={{ flex: 1 }} onScroll={onScroll} onLayout={onLayout} scrollEventThrottle={200}>
+      <OfficeCanvas {...canvas} seen={seen} />
+    </ScrollView>
+  );
+}
+
+/** One host's floor: its title row, and its office unless folded. */
+export interface FloorView {
+  hostId: string;
+  office: Office;
+  folded: boolean;
+  /** The title row, drawn by the caller. */
+  title: ReactElement;
+}
+
+export interface OfficeFloorsProps extends Omit<OfficeSceneProps, "office"> {
+  floors: readonly FloorView[];
+  /** Drawn under the last floor: the hosts folded away. */
+  footer?: ReactElement | null;
+}
+
+/**
+ * Every host's office, one floor under the other in one scroll, each under its
+ * host's title. The rooms on screen are reported across floors, so only those
+ * are animated and compete for live timelines.
+ */
+export function OfficeFloors({ floors, footer = null, onRoomsInView, inView = null, ...canvas }: OfficeFloorsProps) {
+  const { tile } = canvas;
+  const seen = useMemo(() => (inView ? new Set(inView) : null), [inView]);
+  const tops = useRef(new Map<string, number>());
+  const floorsRef = useRef(floors);
+  floorsRef.current = floors;
+  const { onScroll, onLayout, report } = useRoomsInView(
+    onRoomsInView,
+    (top, height) =>
+      floorsInView(
+        floorsRef.current.flatMap((floor) => {
+          const at = tops.current.get(floor.hostId);
+          return floor.folded || at === undefined ? [] : [{ office: floor.office, top: at }];
+        }),
+        top,
+        height,
+        tile,
+      ),
+    [floors, tile],
+  );
+  const placeFloor = (hostId: string) => (event: LayoutChangeEvent) => {
+    tops.current.set(hostId, event.nativeEvent.layout.y);
+    report();
+  };
+  return (
+    <ScrollView style={{ flex: 1 }} onScroll={onScroll} onLayout={onLayout} scrollEventThrottle={200}>
+      {floors.map((floor) => (
+        <View key={floor.hostId}>
+          {floor.title}
+          {floor.folded ? null : (
+            <View onLayout={placeFloor(floor.hostId)}>
+              <OfficeCanvas
+                {...canvas}
+                office={floor.office}
+                // An envelope only travels inside one host.
+                exchanges={canvas.exchanges.filter((exchange) => floor.office.roomOf.has(exchange.to))}
+                seen={seen}
+              />
+            </View>
+          )}
+        </View>
+      ))}
+      {footer}
+    </ScrollView>
+  );
+}
+
+function OfficeCanvas({
   theme,
   office,
   tile,
@@ -854,35 +974,10 @@ export function OfficeScene({
   onLeft,
   onOpenClosed,
   available,
-  onRoomsInView,
-  inView = null,
-}: OfficeSceneProps) {
-  const seen = useMemo(() => (inView ? new Set(inView) : null), [inView]);
+  seen,
+}: CanvasProps) {
   const width = office.width * tile;
   const height = office.height * tile;
-  const scroll = useRef({ top: 0, height: 0 });
-  const reported = useRef("");
-  const report = () => {
-    if (!onRoomsInView || scroll.current.height === 0) return;
-    const rooms = roomsInView(office, scroll.current.top / tile, (scroll.current.top + scroll.current.height) / tile);
-    const key = rooms.join("|");
-    if (key === reported.current) return;
-    reported.current = key;
-    onRoomsInView(rooms);
-  };
-  const reportRef = useRef(report);
-  reportRef.current = report;
-  useEffect(() => {
-    reportRef.current();
-  }, [office, tile]);
-  const onScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
-    scroll.current.top = event.nativeEvent.contentOffset.y;
-    report();
-  };
-  const onLayout = (event: LayoutChangeEvent) => {
-    scroll.current.height = event.nativeEvent.layout.height;
-    report();
-  };
 
   const mail = useMemo(() => {
     const counts = new Map<string, number>();
@@ -972,8 +1067,7 @@ export function OfficeScene({
   const everyone = [...cast.values(), ...departing.current.values()];
 
   return (
-    <ScrollView style={{ flex: 1 }} onScroll={onScroll} onLayout={onLayout} scrollEventThrottle={200}>
-      {/* Only a width too narrow for one desk scrolls sideways. */}
+      /* Only a width too narrow for one desk scrolls sideways. */
       <ScrollView
         horizontal
         scrollEnabled={office.cramped}
@@ -1083,6 +1177,5 @@ export function OfficeScene({
           })}
         </View>
       </ScrollView>
-    </ScrollView>
   );
 }
